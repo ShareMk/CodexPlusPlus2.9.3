@@ -1,0 +1,169 @@
+use super::*;
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Query) {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    fs::create_dir_all(home.join("sessions")).unwrap();
+    let home = fs::canonicalize(home).unwrap();
+    let settings = root.path().join("settings.json");
+    fs::write(
+        &settings,
+        r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+    )
+    .unwrap();
+    let options = Query::parse(&json!({}), Local::now().date_naive()).unwrap();
+    (root, home, settings, options)
+}
+
+fn settled(home: &Path, settings: &Path, options: &Query) -> Value {
+    for _ in 0..1000 {
+        let response = query_with_settings(home, options, &json!({}), settings.to_owned());
+        if response["scan"]["processing"] == false {
+            if response["complete"] == true {
+                return response;
+            }
+            // 采集器并发写缓存时允许本轮 partial，等待重试后的完整快照。
+            if let Some(cache) = homes().lock().unwrap().get(home) {
+                cache.lock().unwrap().refreshed = None;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("isolated index did not settle");
+}
+
+#[test]
+fn disabled_query_creates_no_index_or_cache() {
+    let _serial = SERIAL.lock().unwrap();
+    let (root, home, settings, options) = fixture();
+    fs::write(&settings, r#"{"usageHistoryEnabled":false}"#).unwrap();
+    let response = query_with_settings(&home, &options, &json!({}), settings);
+    assert_eq!(response["enabled"], false);
+    assert!(!homes().lock().unwrap().contains_key(&home));
+    assert!(!root.path().join("usage-history").exists());
+}
+
+#[test]
+fn idle_expiry_releases_index_and_clear_joins_inflight_worker() {
+    let _serial = SERIAL.lock().unwrap();
+    let (_root, home, settings, options) = fixture();
+    assert_eq!(settled(&home, &settings, &options)["complete"], true);
+    let cache = homes().lock().unwrap()[&home].clone();
+    let weak = Arc::downgrade(&cache);
+    cache.lock().unwrap().touched = Instant::now() - IDLE_TIMEOUT - Duration::from_secs(1);
+    assert!(evict_idle(&home, &cache));
+    drop(cache);
+    assert!(weak.upgrade().is_none());
+    assert!(collectors().lock().unwrap().contains_key(&home));
+    let _ = query_with_settings(&home, &options, &json!({}), settings);
+    clear(&home);
+    assert!(!homes().lock().unwrap().contains_key(&home));
+    assert!(!collectors().lock().unwrap().contains_key(&home));
+}
+
+#[test]
+fn enabled_recording_captures_without_a_history_query_and_stops_when_disabled() {
+    use fs2::FileExt;
+    use std::io::Write;
+
+    let _serial = SERIAL.lock().unwrap();
+    let _request_log = codex_plus_core::request_log::request_log_test_guard();
+    let (root, home, settings, options) = fixture();
+    let request_log = root.path().join("requests.jsonl");
+    let request = |id: &str| {
+        let at = Local::now().timestamp_millis();
+        json!({"id":id,"threadId":"00000000-0000-4000-8000-000000000001",
+            "model":"provider/model","upstreamModel":"model","relayId":"provider","relayName":"Provider",
+            "success":true,"state":"success","statusCode":200,"timestampMs":at,"startedAtMs":at-100,
+            "attempts":1,"autoRetries":0,"finalResponseEvidence":"final-response-v1","finalResponseId":id,
+            "usage":{"inputTokens":100,"outputTokens":10,"cachedTokens":20,"cachedTokensKnown":true}})
+    };
+    fs::write(&request_log, format!("{}\n", request("before-query"))).unwrap();
+    codex_plus_core::request_log::set_request_log_path_for_tests(Some(request_log.clone()));
+    let started = sync_provider_capture(&home, &settings);
+    codex_plus_core::request_log::set_request_log_path_for_tests(None);
+    started.unwrap();
+    assert!(!homes().lock().unwrap().contains_key(&home));
+    let storage = provider_cache::storage_dir(&home, &settings);
+    let captured = |id: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if storage.join("usage-provider-cache.sqlite").exists() {
+                let db = rusqlite::Connection::open_with_flags(
+                    storage.join("usage-provider-cache.sqlite"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                let found = db.query_row(
+                    "SELECT count(*) FROM completed_proxy_requests r
+                     JOIN completed_proxy_request_extra e USING(id)
+                     WHERE r.id=?1 AND json_extract(r.data,'$.relayId')='provider'
+                     AND json_extract(e.data,'$.final_response_id')=?1
+                     AND json_extract(e.data,'$.cached_tokens_known')=1",
+                    [id],
+                    |row| row.get::<_, i64>(0),
+                );
+                if matches!(found, Ok(1)) {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "request {id} was not captured");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    captured("before-query");
+    let lock = File::open(storage.join("usage-provider-collector.lock")).unwrap();
+    assert!(lock.try_lock_exclusive().is_err());
+    sync_provider_capture(&home, &settings).unwrap();
+    assert!(lock.try_lock_exclusive().is_err());
+    assert_eq!(settled(&home, &settings, &options)["complete"], true);
+    let cache = homes().lock().unwrap()[&home].clone();
+    cache.lock().unwrap().touched = Instant::now() - IDLE_TIMEOUT - Duration::from_secs(1);
+    assert!(evict_idle(&home, &cache));
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(&request_log)
+        .unwrap();
+    writeln!(log, "{}", request("after-idle")).unwrap();
+    drop(log);
+    captured("after-idle");
+    fs::write(&settings, r#"{"usageHistoryEnabled":false}"#).unwrap();
+    sync_provider_capture(&home, &settings).unwrap();
+    assert!(!collectors().lock().unwrap().contains_key(&home));
+    lock.try_lock_exclusive().unwrap();
+}
+
+#[test]
+fn cursor_and_activity_payloads_require_explicit_opt_in() {
+    let _serial = SERIAL.lock().unwrap();
+    let (_root, home, settings, options) = fixture();
+    let response = settled(&home, &settings, &options);
+    assert_eq!(response["accountingVersion"], 2);
+    assert!(response.get("sessionCursors").is_none());
+    assert!(response.get("activityRecords").is_none());
+    let request = json!({"includeActivity":true,"includeSessionCursors":true});
+    let options = Query::parse(&request, Local::now().date_naive()).unwrap();
+    let response = query_with_settings(&home, &options, &request, settings);
+    assert!(response["activityRecords"].is_array());
+    assert!(response["sessionCursors"].is_array());
+    clear(&home);
+}
+
+#[test]
+fn invalid_scope_and_half_open_time_bounds_are_rejected() {
+    let _serial = SERIAL.lock().unwrap();
+    let (_root, home, settings, options) = fixture();
+    for request in [
+        json!({"scopeSessionId":"not-a-session"}),
+        json!({"startAt":20}),
+        json!({"startAt":20,"endAt":10}),
+    ] {
+        assert_eq!(
+            query_with_settings(&home, &options, &request, settings.clone())["status"],
+            "unavailable"
+        );
+    }
+    assert!(!homes().lock().unwrap().contains_key(&home));
+}
